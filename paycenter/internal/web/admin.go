@@ -475,22 +475,28 @@ func (s *Server) channelTest(w http.ResponseWriter, r *http.Request, _ adminCtx)
 		back(w, r, path, "err", "连接失败："+err.Error())
 		return
 	}
-	info := store.Trunc(compactJSON(data), 200)
+	info, disabled := merchantSummary(data)
+	if disabled {
+		back(w, r, path, "err", "密钥正确，但信联pay 商户已停用："+info)
+		return
+	}
 	// merchant/info passes even when ordering is refused (domain not
 	// authorized, method not opened...), so place and immediately close a
-	// small order with every method the cashier offers.
-	types := ch.VisiblePayTypes()
-	if len(types) == 0 {
-		types = ch.PayTypeList()
-	}
+	// small order with every configured method (hidden ones too, so a
+	// method under maintenance can be checked before showing it again).
+	types := ch.PayTypeList()
 	pub := s.Svc.PublicURL()
 	if len(types) == 0 || pub == "" {
-		back(w, r, path, "ok", "密钥正确（商户信息："+info+"）。未测试下单：需要先配置支付方式和对外地址")
+		back(w, r, path, "ok", "密钥正确（"+info+"）。未测试下单：需要先配置支付方式和对外地址")
 		return
 	}
 	var lines []string
 	failed := 0
 	for i, t := range types {
+		label := t.Name
+		if t.Hidden {
+			label += "（已隐藏）"
+		}
 		out := fmt.Sprintf("PACHK%s%d", time.Now().Format("20060102150405"), i)
 		money := "0.01"
 		res, err := cl.Submit(ctx, xinlian.SubmitRequest{Type: t.Code, OutTradeNo: out, Money: money, Name: "通道连接测试",
@@ -509,24 +515,55 @@ func (s *Server) channelTest(w http.ResponseWriter, r *http.Request, _ adminCtx)
 		}
 		if err != nil {
 			failed++
-			lines = append(lines, fmt.Sprintf("%s：%v", t.Name, err))
+			lines = append(lines, fmt.Sprintf("✕ %s：%v", label, err))
 			continue
 		}
 		note := "已关闭"
 		if err := cl.Close(ctx, out); err != nil {
 			note = "关闭失败，未付款会自动过期"
 		}
-		lines = append(lines, fmt.Sprintf("%s：下单 %s成功（%s，%s）", t.Name, money, res.Type, note))
+		lines = append(lines, fmt.Sprintf("✓ %s：下单 %s成功（%s，%s）", label, money, res.Type, note))
 	}
-	msg := strings.Join(lines, "；")
+	msg := "\n" + strings.Join(lines, "\n")
 	switch {
 	case failed == 0:
-		back(w, r, path, "ok", "连接成功，密钥正确。"+msg)
+		back(w, r, path, "ok", "连接成功，密钥正确（"+info+"）"+msg)
 	case failed == len(types):
-		back(w, r, path, "err", "密钥正确，但下单全部被拒绝。"+msg)
+		back(w, r, path, "err", "密钥正确（"+info+"），但下单全部被拒绝"+msg)
 	default:
-		back(w, r, path, "err", fmt.Sprintf("密钥正确，%d 种支付方式不可用。%s", failed, msg))
+		back(w, r, path, "err", fmt.Sprintf("密钥正确（%s），%d 种支付方式不可用%s", info, failed, msg))
 	}
+}
+
+// merchantSummary turns /api/merchant/info into one readable line and
+// reports whether the merchant is disabled.
+func merchantSummary(data []byte) (string, bool) {
+	var m struct {
+		Name        string `json:"name"`
+		Status      string `json:"status"`
+		FeeRateBps  int    `json:"fee_rate_bps"`
+		SettleCycle string `json:"settle_cycle"`
+		Balance     string `json:"balance"`
+	}
+	if json.Unmarshal(data, &m) != nil || (m.Name == "" && m.Status == "") {
+		return "商户信息：" + store.Trunc(compactJSON(data), 200), false
+	}
+	parts := []string{"商户 " + m.Name}
+	if m.Status == "active" {
+		parts = append(parts, "已启用")
+	} else if m.Status != "" {
+		parts = append(parts, "状态 "+m.Status)
+	}
+	if m.FeeRateBps > 0 {
+		parts = append(parts, fmt.Sprintf("费率 %.2f%%", float64(m.FeeRateBps)/100))
+	}
+	if m.SettleCycle != "" {
+		parts = append(parts, "结算 "+m.SettleCycle)
+	}
+	if m.Balance != "" {
+		parts = append(parts, "余额 "+m.Balance+" 元")
+	}
+	return strings.Join(parts, "，"), m.Status == "disabled"
 }
 
 var minAmountRe = regexp.MustCompile(`(\d+)\s*分`)

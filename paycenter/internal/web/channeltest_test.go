@@ -23,3 +23,13 @@ func TestMinAmount(t *testing.T) {
 		}
 	}
 }
+
+func TestMerchantSummary(t *testing.T) {
+	s, off := merchantSummary([]byte(`{"pid":"1","name":"示例","status":"active","fee_rate_bps":250,"settle_cycle":"T1","balance":"88.88"}`))
+	if off || s != "商户 示例，已启用，费率 2.50%，结算 T1，余额 88.88 元" {
+		t.Fatalf("%q %v", s, off)
+	}
+	if _, off := merchantSummary([]byte(`{"name":"x","status":"disabled"}`)); !off {
+		t.Fatal("disabled not detected")
+	}
+}
